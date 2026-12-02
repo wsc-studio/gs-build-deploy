@@ -1,0 +1,134 @@
+# syntax=docker/dockerfile:1
+# =====================================================================
+# FastDFS 6.18.2 + nginx 1.30.8 + fastdfs-nginx-module V1.26
+# 依赖链：libfastcommon 1.0.89 -> libserverframe 1.2.17 -> fastdfs 6.18.2 -> nginx+模块
+#
+# 单镜像多角色（ROLE 环境变量）：
+#   ROLE=tracker  -> fdfs_trackerd
+#   ROLE=storage  -> fdfs_storaged + nginx（下载走 nginx 模块，6.x 无内置 HTTP）
+#   ROLE=all      -> 三个一起（单机验证用）
+#
+# 约定：
+#   1. 数据目录固定 /data/fastdfs，容器内外路径必须一致
+#      （mod_fastdfs.conf 里的 store_path0 是绝对路径，改挂载点就 404）
+#   2. 端口 22122 / 23000 / 8888 与老环境保持一致，客户端不用改
+#   3. 配置全部由 /opt/fastdfs-init/*.conf.tpl 渲染，换环境只改环境变量
+# =====================================================================
+
+ARG DEBIAN_RELEASE=bookworm
+
+# ---------- 编译阶段 ----------
+FROM debian:${DEBIAN_RELEASE} AS build
+
+ARG NGINX_VERSION=1.30.8
+ARG FASTDFS_VERSION=6.18.2
+ARG LIBFASTCOMMON_VERSION=1.0.89
+# FastDFS 6.09+ 起依赖 libserverframe（fdfs_global.h 引用 sf/sf_global.h，
+# fastdfs-nginx-module 的 config 里还有 -lserverframe），6.15.2 起至少需要 1.2.11
+ARG LIBSERVERFRAME_VERSION=1.2.17
+# 模块仓库的 tag 是 V1.26 这种形式，这里只写版本号，URL 里拼 V 前缀
+ARG FASTDFS_NGINX_MODULE_VERSION=1.26
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl \
+        gcc g++ make libtool pkg-config \
+        libpcre2-dev zlib1g-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# 1) libfastcommon：FastDFS 的公共库，必须先装
+RUN curl -fsSL --retry 3 -o libfastcommon.tar.gz \
+        "https://github.com/happyfish100/libfastcommon/archive/refs/tags/V${LIBFASTCOMMON_VERSION}.tar.gz" \
+    && tar xzf libfastcommon.tar.gz \
+    && cd "libfastcommon-${LIBFASTCOMMON_VERSION}" \
+    && ./make.sh && ./make.sh install
+
+# 2) libserverframe：FastDFS 6.09+ 的网络基础库（头文件装到 /usr/include/sf）
+RUN curl -fsSL --retry 3 -o libserverframe.tar.gz \
+        "https://github.com/happyfish100/libserverframe/archive/refs/tags/V${LIBSERVERFRAME_VERSION}.tar.gz" \
+    && tar xzf libserverframe.tar.gz \
+    && cd "libserverframe-${LIBSERVERFRAME_VERSION}" \
+    && ./make.sh && ./make.sh install
+
+# 3) FastDFS 本体（make.sh install 会把 conf 样例装到 /etc/fdfs）
+RUN curl -fsSL --retry 3 -o fastdfs.tar.gz \
+        "https://github.com/happyfish100/fastdfs/archive/refs/tags/V${FASTDFS_VERSION}.tar.gz" \
+    && tar xzf fastdfs.tar.gz \
+    && cd "fastdfs-${FASTDFS_VERSION}" \
+    && ./make.sh && ./make.sh install
+
+# 4) nginx + fastdfs-nginx-module（静态模块，必须 --add-module 编译进去）
+RUN curl -fsSL --retry 3 -o nginx.tar.gz "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" \
+    && tar xzf nginx.tar.gz \
+    && curl -fsSL --retry 3 -o module.tar.gz \
+        "https://github.com/happyfish100/fastdfs-nginx-module/archive/refs/tags/V${FASTDFS_NGINX_MODULE_VERSION}.tar.gz" \
+    && tar xzf module.tar.gz \
+    && cd "nginx-${NGINX_VERSION}" \
+    && ./configure \
+        --prefix=/usr/local/nginx \
+        --with-http_ssl_module \
+        --with-http_realip_module \
+        --with-http_stub_status_module \
+        --with-http_gzip_static_module \
+        --with-http_v2_module \
+        --with-cc-opt="-Wno-error" \
+        --add-module="/src/fastdfs-nginx-module-${FASTDFS_NGINX_MODULE_VERSION}/src" \
+    && make -j"$(nproc)" \
+    && make install
+
+# 5) 汇总产物（find 而不是写死路径，避免不同发行版安装目录差异导致构建中断）
+RUN mkdir -p /out/bin /out/lib \
+    && find /usr/bin /usr/local/bin -maxdepth 1 -name 'fdfs_*' -type f -exec cp {} /out/bin/ \; \
+    && find /usr/lib /usr/local/lib -maxdepth 2 \
+        \( -name 'libfastcommon.so*' -o -name 'libserverframe.so*' -o -name 'libfdfsclient.so*' \) \
+        -exec cp -P {} /out/lib/ \; \
+    && ls -l /out/bin /out/lib
+
+# ---------- 运行阶段 ----------
+FROM debian:${DEBIAN_RELEASE}-slim
+
+LABEL org.opencontainers.image.title="fastdfs" \
+      org.opencontainers.image.description="FastDFS 6.18.2 + nginx 1.30.8 + fastdfs-nginx-module V1.26"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates libpcre2-8-0 zlib1g libssl3 \
+        procps netcat-openbsd gettext-base curl tini \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /out/bin/ /usr/local/bin/
+COPY --from=build /out/lib/ /usr/local/lib/
+COPY --from=build /usr/local/nginx /usr/local/nginx
+
+# 配置模板与启动脚本（ASCII + LF，容器内直接执行）
+COPY fastdfs/ /opt/fastdfs-init/
+
+# 数据目录：老环境用的就是这些名字，别改
+RUN ldconfig \
+    && mkdir -p /etc/fdfs \
+                /data/fastdfs/tracker \
+                /data/fastdfs/storage \
+                /data/fastdfs/nginx \
+                /data/fastdfs/client \
+    && chmod +x /opt/fastdfs-init/entrypoint.sh \
+    && ln -sf /usr/local/nginx/sbin/nginx /usr/local/bin/nginx
+
+ENV ROLE=all \
+    BASE_PATH=/data/fastdfs \
+    GROUP_NAME=group1 \
+    TRACKER_HOST=127.0.0.1 \
+    TRACKER_PORT=22122 \
+    STORAGE_PORT=23000 \
+    HTTP_PORT=8888 \
+    BIND_ADDR= \
+    RESERVED_SPACE=20% \
+    USE_STORAGE_ID=false \
+    LOG_LEVEL=info \
+    ACCESS_LOG=false
+
+EXPOSE 22122 23000 8888
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD sh -c 'if [ "$ROLE" = "tracker" ]; then nc -z 127.0.0.1 "$TRACKER_PORT"; else curl -fsS "http://127.0.0.1:${HTTP_PORT}/healthz" > /dev/null; fi'
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/opt/fastdfs-init/entrypoint.sh"]

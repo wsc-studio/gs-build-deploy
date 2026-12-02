@@ -1,0 +1,90 @@
+name: Build and Push FastDFS Image
+permissions:
+  contents: read
+  packages: write
+on:
+  workflow_dispatch:
+    inputs:
+      fastdfs_version:
+        description: "FastDFS 版本（不带 V 前缀）"
+        required: false
+        default: "6.18.2"
+      libfastcommon_version:
+        description: "libfastcommon 版本（不带 V 前缀）"
+        required: false
+        default: "1.0.89"
+      libserverframe_version:
+        description: "libserverframe 版本（不带 V 前缀）"
+        required: false
+        default: "1.2.17"
+      nginx_version:
+        description: "nginx 版本"
+        required: false
+        default: "1.30.8"
+      module_version:
+        description: "fastdfs-nginx-module 版本（不带 V 前缀，如 1.26）"
+        required: false
+        default: "1.26"
+  push:
+    paths:
+      - "Dockerfile.fastdfs"
+      - "fastdfs/**"
+      - ".github/workflows/fastdfs-image.yml"
+
+env:
+  FASTDFS_VERSION: ${{ inputs.fastdfs_version || '6.18.2' }}
+  LIBFASTCOMMON_VERSION: ${{ inputs.libfastcommon_version || '1.0.89' }}
+  LIBSERVERFRAME_VERSION: ${{ inputs.libserverframe_version || '1.2.17' }}
+  NGINX_VERSION: ${{ inputs.nginx_version || '1.30.8' }}
+  MODULE_VERSION: ${{ inputs.module_version || '1.26' }}
+  IMAGE: ghcr.io/wsc-studio/fastdfs
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: tags
+        run: |
+          set -eu
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          VERSION_TAG="${FASTDFS_VERSION}-nginx${NGINX_VERSION}"
+          {
+            echo "list<<EOF"
+            echo "${IMAGE}:${VERSION_TAG}"
+            echo "${IMAGE}:latest"
+            echo "${IMAGE}:${VERSION_TAG}-${SHORT_SHA}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.fastdfs
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.list }}
+          build-args: |
+            FASTDFS_VERSION=${{ env.FASTDFS_VERSION }}
+            LIBFASTCOMMON_VERSION=${{ env.LIBFASTCOMMON_VERSION }}
+            LIBSERVERFRAME_VERSION=${{ env.LIBSERVERFRAME_VERSION }}
+            NGINX_VERSION=${{ env.NGINX_VERSION }}
+            FASTDFS_NGINX_MODULE_VERSION=${{ env.MODULE_VERSION }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
